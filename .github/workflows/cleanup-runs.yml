@@ -1,7 +1,7 @@
 name: Clean up runs
 
 # This repo is public, so anyone could read a run and its logs. As soon as an
-# iOS run ends, that run and every other finished iOS run (logs included) is
+# iOS or Android run ends, that run and every other finished iOS/Android run (logs included) is
 # deleted; runs of the repo's other workflows are left alone. Only this
 # cleanup run itself stays until the next cleanup removes it.
 # To keep a run (for debugging a failure) set the repository variable KEEP_LOGS
@@ -9,7 +9,7 @@ name: Clean up runs
 
 on:
   workflow_run:
-    workflows: [iOS TestFlight, iOS Production, iOS Verify Setup, iOS Status, iOS Age Rating, iOS Setup]
+    workflows: [iOS TestFlight, iOS Production, iOS Verify Setup, iOS Status, iOS Age Rating, iOS Setup, Android Verify Setup]
     types: [completed]
 
 permissions:
@@ -27,7 +27,7 @@ jobs:
           SELF: ${{ github.run_id }}
         run: |
           ids="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=completed&per_page=100" \
-            -q ".workflow_runs[] | select(.id != $SELF) | select(.name | test(\"^(iOS |Clean up runs$)\")) | .id")"
+            -q ".workflow_runs[] | select(.id != $SELF) | select(.name | test(\"^(iOS |Android |Clean up runs$)\")) | .id")"
           left=0
           for id in $ids; do
             for i in 1 2 3; do
