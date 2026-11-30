@@ -9,7 +9,7 @@ name: Clean up runs
 
 on:
   workflow_run:
-    workflows: [iOS TestFlight, iOS Production, iOS Verify Setup, iOS Status, iOS Age Rating, iOS Setup, Android Verify Setup]
+    workflows: [iOS TestFlight, iOS Production, iOS Verify Setup, iOS Status, iOS Age Rating, iOS Setup, Android Verify Setup, Android Internal, Android Production]
     types: [completed]
 
 permissions:

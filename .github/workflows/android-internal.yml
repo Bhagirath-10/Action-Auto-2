@@ -1,0 +1,109 @@
+name: Android Internal
+
+# Builds an app from its PRIVATE repo on a free Linux runner, signs it with the
+# app's upload key and releases it on Google Play's Internal testing track
+# (Android's TestFlight). Promote it afterwards with "Android Production".
+# Values live in the GitHub environment named like the app (see android-verify.yml).
+# Runs and logs are deleted when they end (cleanup-runs.yml).
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: App
+        type: choice
+        options: [splik, pillowo]
+      version_code:
+        description: versionCode (empty = one higher than the highest used on Google Play)
+        type: string
+        default: ""
+      release_notes:
+        description: What's new (for testers)
+        type: string
+        default: ""
+      ref:
+        description: Branch / commit of the private repo (empty = PRIVATE_REF secret)
+        type: string
+        default: ""
+      flutter_version:
+        description: Flutter version for the Android build (empty = FLUTTER_VERSION variable / latest stable)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ inputs.app }} -> Google Play internal
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.app }}
+    env:
+      PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+      ANDROID_PACKAGE: ${{ secrets.ANDROID_PACKAGE }}
+    steps:
+      - name: Checkout workflow scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          show-progress: false
+
+      - name: Google Play access
+        id: play
+        run: |
+          pip install --quiet --disable-pip-version-check google-auth requests
+          python3 scripts/play.py check
+
+      - name: Checkout private app repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ secrets.APP_REPO }}
+          ref: ${{ inputs.ref != '' && inputs.ref || secrets.PRIVATE_REF }}
+          token: ${{ inputs.app == 'splik' && secrets.GAHAN_REPOS || secrets.PRIVATE_REPO }}
+          path: src
+          persist-credentials: false
+          show-progress: false
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.flutter_version != '' && inputs.flutter_version || vars.FLUTTER_VERSION }}
+
+      - name: Signing
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ks="$RUNNER_TEMP/upload.jks"
+          printf '%s' "$KS_B64" | base64 -d > "$ks"
+          printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=%s\n' \
+            "$KS_PASS" "$KEY_PASS" "$KEY_ALIAS" "$ks" > src/android/key.properties
+          echo "Keystore and key.properties written (outside the logs)"
+
+      - name: Build signed .aab
+        working-directory: src
+        env:
+          NEXT_CODE: ${{ steps.play.outputs.max_code }}
+          WANT_CODE: ${{ inputs.version_code }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          code="${WANT_CODE:-$((NEXT_CODE + 1))}"
+          if [ "$code" -le "$NEXT_CODE" ]; then echo "::error::versionCode $code is not above $NEXT_CODE"; exit 1; fi
+          flutter pub get > /dev/null
+          flutter build appbundle --release --build-number="$code" 2>&1 | tail -n 25
+          ls -la build/app/outputs/bundle/release/
+
+      - name: Upload to Internal testing
+        env:
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          python3 scripts/play.py upload src/build/app/outputs/bundle/release/app-release.aab internal | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Remove signing files
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload.jks" src/android/key.properties

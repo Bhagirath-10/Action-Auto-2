@@ -1,0 +1,55 @@
+name: Android Production
+
+# Puts a build that is already on Google Play's Internal testing track on the
+# Production track; Google then reviews it and it goes live after approval.
+# Runs in the "<app>-production" environment, so it waits for a reviewer's
+# approval like "iOS Production". Nothing is rebuilt.
+# Runs and logs are deleted when they end (cleanup-runs.yml).
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: App
+        type: choice
+        options: [splik, pillowo]
+      version_code:
+        description: versionCode to release (empty = the newest on Internal testing)
+        type: string
+        default: ""
+      release_notes:
+        description: What's new (shown on Google Play)
+        type: string
+        default: "Bug fixes and performance improvements."
+      rollout:
+        description: Percent of users (100 = everyone; e.g. 20 = staged rollout)
+        type: string
+        default: "100"
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    name: ${{ inputs.app }} -> Google Play production
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.app }}-production
+    steps:
+      - name: Checkout workflow scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          show-progress: false
+
+      - name: Release on Production (Google review)
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          ANDROID_PACKAGE: ${{ secrets.ANDROID_PACKAGE }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          ROLLOUT: ${{ inputs.rollout }}
+          CODE: ${{ inputs.version_code }}
+        run: |
+          pip install --quiet --disable-pip-version-check google-auth requests
+          python3 scripts/play.py promote production $CODE | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
