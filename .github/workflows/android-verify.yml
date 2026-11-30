@@ -25,6 +25,10 @@ on:
         description: Branch / commit of the private repo (empty = PRIVATE_REF secret)
         type: string
         default: ""
+      flutter_version:
+        description: Flutter version for the Android build (empty = FLUTTER_VERSION variable / latest stable)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -67,7 +71,7 @@ jobs:
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
-          flutter-version: ${{ vars.FLUTTER_VERSION }}
+          flutter-version: ${{ inputs.flutter_version != '' && inputs.flutter_version || vars.FLUTTER_VERSION }}
 
       - name: Signing
         if: inputs.build_test
