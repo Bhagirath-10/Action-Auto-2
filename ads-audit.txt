@@ -1,5 +1,5 @@
-run 4: every device, both sites
-devices: all
+run 5: placement on every page, real ads on key pages
+devices: random
 
 Change the first line of this file to start a new ads audit run.
 Second line: "devices: all" audits all eight devices per site; "devices: random" picks three

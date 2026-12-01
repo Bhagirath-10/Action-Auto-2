@@ -1,10 +1,11 @@
-name: Ads audit (safe mode)
+name: Ads audit
 
-# Audits where ads sit on our sites: every page, on three random devices per site (one
-# desktop or laptop, one tablet, one phone), six audits in parallel; or on all eight devices
-# per site when ads-audit.txt holds the line "devices: all".
-# Safe mode only: the audit script blocks every ad network and analytics request and never
-# clicks anything, so a run creates no ad impressions, ad clicks or visits.
+# Audits the ads on our sites: every page, on three random devices per site (one desktop or
+# laptop, one tablet, one phone), six audits in parallel; or on all eight devices per site
+# when ads-audit.txt holds the line "devices: all".
+# Every page is audited in safe mode: ad networks and analytics are blocked, so it creates no
+# ad impressions or visits. A few key pages per site are then opened once more with real ads
+# allowed, to see what actually loads. Nothing is ever clicked.
 # Nothing of the results is public: the scripts come from branch "ads-audit" of the private
 # repository, the report and screenshots go to its branch "ads-audit-results" (one folder
 # per run under runs/), and this log shows only PASS / FAIL lines with counts.
@@ -114,7 +115,7 @@ jobs:
             npx playwright install --with-deps chromium >> "$RUNNER_TEMP/out/install.txt" 2>&1
             echo "fallback=1" >> "$GITHUB_OUTPUT"
           fi
-      - name: Audit every page (ads and analytics blocked, nothing clicked)
+      - name: Audit every page (nothing is clicked)
         working-directory: ads-audit
         env:
           AUDIT_FORCE_CHROMIUM: ${{ steps.install.outputs.fallback }}
