@@ -87,18 +87,30 @@ jobs:
           sparse-checkout: ads-audit
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
+      # Install output goes to the private results only. Apple devices use WebKit (Safari); if
+      # it cannot be installed, Chromium is used with that device's screen and browser identity.
       - name: Install the browser
+        id: install
         working-directory: ads-audit
         run: |
+          mkdir -p "$RUNNER_TEMP/out"
           npm init -y > /dev/null
-          npm install playwright@1.48.2 > /dev/null 2>&1
-          npx playwright install --with-deps ${{ matrix.engine }} > /dev/null 2>&1
+          npm install playwright@1.63.0 > "$RUNNER_TEMP/out/install.txt" 2>&1
+          if npx playwright install --with-deps ${{ matrix.engine }} >> "$RUNNER_TEMP/out/install.txt" 2>&1; then
+            echo "Browser: ${{ matrix.engine }}"
+          else
+            echo "Browser: ${{ matrix.engine }} could not be installed, using chromium" | tee -a "$RUNNER_TEMP/out/install.txt"
+            npx playwright install --with-deps chromium >> "$RUNNER_TEMP/out/install.txt" 2>&1
+            echo "fallback=1" >> "$GITHUB_OUTPUT"
+          fi
       - name: Audit every page (ads and analytics blocked, nothing clicked)
         working-directory: ads-audit
+        env:
+          AUDIT_FORCE_CHROMIUM: ${{ steps.install.outputs.fallback }}
         run: |
           node audit.cjs "$RUNNER_TEMP/out" "${{ matrix.site }}" "${{ matrix.device }}" > "$RUNNER_TEMP/console.txt" 2>&1 || true
-          cp "$RUNNER_TEMP/console.txt" "$RUNNER_TEMP/out/console.txt" 2>/dev/null || { mkdir -p "$RUNNER_TEMP/out"; cp "$RUNNER_TEMP/console.txt" "$RUNNER_TEMP/out/console.txt"; }
+          cp "$RUNNER_TEMP/console.txt" "$RUNNER_TEMP/out/console.txt"
           grep -E '^(PASS|FAIL) ' "$RUNNER_TEMP/console.txt" | tail -1 | tee "$RUNNER_TEMP/line.txt" || true
           [ -s "$RUNNER_TEMP/line.txt" ] || echo "FAIL ${{ matrix.site }} ${{ matrix.device }}: the audit did not finish (details in the private results)" | tee "$RUNNER_TEMP/line.txt"
       - name: Results to the private repository
