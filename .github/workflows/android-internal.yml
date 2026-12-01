@@ -17,8 +17,13 @@ on:
         description: versionCode (empty = one higher than the highest used on Google Play)
         type: string
         default: ""
+      track:
+        description: Google Play track to release on (production = straight to Google review)
+        type: choice
+        options: [internal, production]
+        default: internal
       release_notes:
-        description: What's new (for testers)
+        description: What's new
         type: string
         default: ""
       ref:
@@ -97,11 +102,12 @@ jobs:
           flutter build appbundle --release --build-number="$code" 2>&1 | tail -n 25
           ls -la build/app/outputs/bundle/release/
 
-      - name: Upload to Internal testing
+      - name: Upload to Google Play (${{ inputs.track }})
         env:
           RELEASE_NOTES: ${{ inputs.release_notes }}
+          TRACK: ${{ inputs.track }}
         run: |
-          python3 scripts/play.py upload src/build/app/outputs/bundle/release/app-release.aab internal | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/play.py upload src/build/app/outputs/bundle/release/app-release.aab "$TRACK" | tee -a "$GITHUB_STEP_SUMMARY"
           exit "${PIPESTATUS[0]}"
 
       - name: Remove signing files
