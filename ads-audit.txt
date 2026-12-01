@@ -1,7 +1,10 @@
-run 5: placement on every page, real ads on key pages
+run 6: real ads on every page, both sites
 devices: random
+ads: all-pages
 
 Change the first line of this file to start a new ads audit run.
-Second line: "devices: all" audits all eight devices per site; "devices: random" picks three
-(one desktop or laptop, one tablet, one phone).
-Results: private repository, branch ads-audit-results, folder runs/.
+devices: "all" audits all eight devices per site; "random" picks three (one desktop or
+  laptop, one tablet, one phone).
+ads: "all-pages" opens every page with real ads allowed (occasional review only);
+  "key-pages" blocks ads everywhere except a few key pages per site.
+Nothing is ever clicked. Results: private repository, branch ads-audit-results, folder runs/.
