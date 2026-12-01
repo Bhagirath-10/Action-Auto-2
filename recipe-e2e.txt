@@ -1,2 +1,1 @@
-claude/gracious-pasteur-xvuoe4-e2e-win379 0 0 5 probe
-https://www.win379.com
+claude/gracious-pasteur-xvuoe4-e2e-win379 4 0 20
