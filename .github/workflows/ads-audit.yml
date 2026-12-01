@@ -1,7 +1,8 @@
 name: Ads audit (safe mode)
 
 # Audits where ads sit on our sites: every page, on three random devices per site (one
-# desktop or laptop, one tablet, one phone), six audits in parallel.
+# desktop or laptop, one tablet, one phone), six audits in parallel; or on all eight devices
+# per site when ads-audit.txt holds the line "devices: all".
 # Safe mode only: the audit script blocks every ad network and analytics request and never
 # clicks anything, so a run creates no ad impressions, ad clicks or visits.
 # Nothing of the results is public: the scripts come from branch "ads-audit" of the private
@@ -64,10 +65,19 @@ jobs:
           ref: ${{ env.SCRIPT_REF }}
           token: ${{ secrets[steps.token.outputs.name] }}
           sparse-checkout: ads-audit
-      - name: Pick three random devices per site
+      - uses: actions/checkout@v4
+        with:
+          path: pub
+          sparse-checkout: ads-audit.txt
+          sparse-checkout-cone-mode: false
+      # ads-audit.txt may hold a line "devices: all" (every device) or "devices: random" (default).
+      - name: Pick the devices (three random per site, or all)
         id: pick
         run: |
-          echo "matrix=$(node ads-audit/plan.cjs)" >> "$GITHUB_OUTPUT"
+          MODE=random
+          grep -qiE '^devices:[[:space:]]*all[[:space:]]*$' pub/ads-audit.txt && MODE=all
+          echo "Devices: $MODE"
+          echo "matrix=$(node ads-audit/plan.cjs "$MODE")" >> "$GITHUB_OUTPUT"
           echo "stamp=$(TZ=Asia/Kolkata date +%Y%m%d-%H%M%S)-run${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
 
   audit:
@@ -120,8 +130,8 @@ jobs:
           DEST: runs/${{ needs.plan.outputs.stamp }}/${{ matrix.site }}/${{ matrix.device }}
         run: |
           [ -d "$RUNNER_TEMP/out" ] || exit 0
-          # Six audits push to the same branch, so fetch again and retry when another got in first.
-          for try in 1 2 3 4 5 6 7 8 9 10; do
+          # The audits push to the same branch, so fetch again and retry when another got in first.
+          for try in $(seq 1 25); do
             rm -rf "$RUNNER_TEMP/res" && mkdir -p "$RUNNER_TEMP/res" && cd "$RUNNER_TEMP/res"
             git init -q
             git remote add origin "https://x-access-token:${TOKEN}@github.com/${PRIVATE_REPO}.git"

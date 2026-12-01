@@ -1,4 +1,7 @@
-run 3: newer browser, WebKit fallback
+run 4: every device, both sites
+devices: all
 
 Change the first line of this file to start a new ads audit run.
+Second line: "devices: all" audits all eight devices per site; "devices: random" picks three
+(one desktop or laptop, one tablet, one phone).
 Results: private repository, branch ads-audit-results, folder runs/.
