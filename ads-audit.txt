@@ -1,6 +1,6 @@
-run 6: real ads on every page, both sites
+run 7: Synoventum at its real address; why ad spots stay empty
 devices: random
-ads: all-pages
+ads: key-pages
 
 Change the first line of this file to start a new ads audit run.
 devices: "all" audits all eight devices per site; "random" picks three (one desktop or
