@@ -1,4 +1,4 @@
-run 1: first full audit of both sites
+run 2: first full audit of both sites (token fixed)
 
 Change the first line of this file to start a new ads audit run.
 Results: private repository, branch ads-audit-results, folder runs/.
