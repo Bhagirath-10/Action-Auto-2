@@ -1,0 +1,152 @@
+name: Ads audit (safe mode)
+
+# Audits where ads sit on our sites: every page, on three random devices per site (one
+# desktop or laptop, one tablet, one phone), six audits in parallel.
+# Safe mode only: the audit script blocks every ad network and analytics request and never
+# clicks anything, so a run creates no ad impressions, ad clicks or visits.
+# Nothing of the results is public: the scripts come from branch "ads-audit" of the private
+# repository, the report and screenshots go to its branch "ads-audit-results" (one folder
+# per run under runs/), and this log shows only PASS / FAIL lines with counts.
+# Runs when ads-audit.txt changes on this branch (change its first line to start a run).
+# Secret needed: PRIVATE_REPO_TOKEN (Contents read and write on the private repository).
+
+on:
+  push:
+    branches: [ads-audit]
+    paths:
+      - ads-audit.txt
+      - .github/workflows/ads-audit.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ads-audit
+  cancel-in-progress: false
+
+env:
+  PRIVATE_REPO: Bhagirath-10/game-auto-2
+  SCRIPT_REF: ads-audit
+  RESULTS_BRANCH: ads-audit-results
+
+jobs:
+  plan:
+    name: pick devices
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+      stamp: ${{ steps.pick.outputs.stamp }}
+    steps:
+      - name: Check the token for the private repository
+        env:
+          TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then echo "::error::Secret PRIVATE_REPO_TOKEN is not set in this repository."; exit 1; fi
+          if ! git ls-remote "https://x-access-token:${TOKEN}@github.com/${PRIVATE_REPO}.git" "refs/heads/${SCRIPT_REF}" 2>/dev/null | grep -q .; then
+            echo "::error::PRIVATE_REPO_TOKEN cannot read branch ${SCRIPT_REF} of the private repository."; exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ env.SCRIPT_REF }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          sparse-checkout: ads-audit
+      - name: Pick three random devices per site
+        id: pick
+        run: |
+          echo "matrix=$(node ads-audit/plan.cjs)" >> "$GITHUB_OUTPUT"
+          echo "stamp=$(TZ=Asia/Kolkata date +%Y%m%d-%H%M%S)-run${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+
+  audit:
+    name: ${{ matrix.site }} on ${{ matrix.device }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ env.SCRIPT_REF }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          sparse-checkout: ads-audit
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install the browser
+        working-directory: ads-audit
+        run: |
+          npm init -y > /dev/null
+          npm install playwright@1.48.2 > /dev/null 2>&1
+          npx playwright install --with-deps ${{ matrix.engine }} > /dev/null 2>&1
+      - name: Audit every page (ads and analytics blocked, nothing clicked)
+        working-directory: ads-audit
+        run: |
+          node audit.cjs "$RUNNER_TEMP/out" "${{ matrix.site }}" "${{ matrix.device }}" > "$RUNNER_TEMP/console.txt" 2>&1 || true
+          cp "$RUNNER_TEMP/console.txt" "$RUNNER_TEMP/out/console.txt" 2>/dev/null || { mkdir -p "$RUNNER_TEMP/out"; cp "$RUNNER_TEMP/console.txt" "$RUNNER_TEMP/out/console.txt"; }
+          grep -E '^(PASS|FAIL) ' "$RUNNER_TEMP/console.txt" | tail -1 | tee "$RUNNER_TEMP/line.txt" || true
+          [ -s "$RUNNER_TEMP/line.txt" ] || echo "FAIL ${{ matrix.site }} ${{ matrix.device }}: the audit did not finish (details in the private results)" | tee "$RUNNER_TEMP/line.txt"
+      - name: Results to the private repository
+        if: always()
+        env:
+          TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          DEST: runs/${{ needs.plan.outputs.stamp }}/${{ matrix.site }}/${{ matrix.device }}
+        run: |
+          [ -d "$RUNNER_TEMP/out" ] || exit 0
+          # Six audits push to the same branch, so fetch again and retry when another got in first.
+          for try in 1 2 3 4 5 6 7 8 9 10; do
+            rm -rf "$RUNNER_TEMP/res" && mkdir -p "$RUNNER_TEMP/res" && cd "$RUNNER_TEMP/res"
+            git init -q
+            git remote add origin "https://x-access-token:${TOKEN}@github.com/${PRIVATE_REPO}.git"
+            if git fetch -q --depth 1 origin "$RESULTS_BRANCH" 2>/dev/null; then git checkout -q -b r FETCH_HEAD; else git checkout -q --orphan r; fi
+            mkdir -p "$DEST" && cp -r "$RUNNER_TEMP/out"/. "$DEST"/
+            git add -A
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Ads audit: ${{ matrix.site }} on ${{ matrix.device }} (${{ needs.plan.outputs.stamp }})"
+            if git push -q origin "HEAD:$RESULTS_BRANCH" 2>/dev/null; then echo "Saved to the private repository"; exit 0; fi
+            sleep $((RANDOM % 20 + 5))
+          done
+          echo "::error::Could not save the results to the private repository."; exit 1
+      - name: Fail if the audit failed
+        if: always()
+        run: grep -q '^PASS' "$RUNNER_TEMP/line.txt"
+
+  report:
+    name: report
+    needs: [plan, audit]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ env.SCRIPT_REF }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          sparse-checkout: ads-audit
+      - name: Build the report and save it to the private repository
+        env:
+          TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          STAMP: ${{ needs.plan.outputs.stamp }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/res" && cd "$RUNNER_TEMP/res"
+          git init -q
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${PRIVATE_REPO}.git"
+          git fetch -q --depth 1 origin "$RESULTS_BRANCH" 2>/dev/null || { echo "FAIL no audit results were saved" | tee "$RUNNER_TEMP/public.txt"; exit 0; }
+          git checkout -q -b r FETCH_HEAD
+          mkdir -p "runs/$STAMP"
+          node "$GITHUB_WORKSPACE/ads-audit/report.cjs" "runs/$STAMP" > "$RUNNER_TEMP/public.txt" 2> "runs/$STAMP/report-errors.txt" || echo "FAIL the report could not be built (details in the private results)" >> "$RUNNER_TEMP/public.txt"
+          [ -s "runs/$STAMP/report-errors.txt" ] || rm -f "runs/$STAMP/report-errors.txt"
+          [ -f README.md ] || printf '# Ads audit results\n\nOne folder per run under `runs/`. Newest last.\n\n' > README.md
+          echo "- [$STAMP](runs/$STAMP/REPORT.md)" >> README.md
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Ads audit report $STAMP"
+          git push -q origin "HEAD:$RESULTS_BRANCH" 2>/dev/null && echo "Report saved to runs/$STAMP of the private repository"
+      - name: Result (counts only)
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/public.txt" ] || { echo "FAIL no report"; exit 1; }
+          cat "$RUNNER_TEMP/public.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          ! grep -q '^FAIL' "$RUNNER_TEMP/public.txt"
