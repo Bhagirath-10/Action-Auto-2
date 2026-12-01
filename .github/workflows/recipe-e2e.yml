@@ -34,7 +34,8 @@ jobs:
       - name: What to test
         id: what
         run: |
-          read -r REF NEW OLD MIN _ < recipe-e2e.txt
+          read -r REF NEW OLD MIN MODE _ < recipe-e2e.txt
+          [ "$MODE" = probe ] && echo "RC_PROBE=1" >> "$GITHUB_ENV"
           for v in "$NEW" "$OLD" "$MIN"; do [ -z "$v" ] || echo "$v" | grep -Eq '^[0-9]{1,3}$' || { echo "::error::not a number"; exit 1; }; done
           echo "RC_NEW=${NEW:-4}" >> "$GITHUB_ENV"; echo "RC_OLD=${OLD:-0}" >> "$GITHUB_ENV"; echo "RC_MIN=${MIN:-25}" >> "$GITHUB_ENV"
           echo "$REF" | grep -Eq '^[A-Za-z0-9._/-]{1,100}$' || { echo "::error::not a valid branch"; exit 1; }
@@ -66,7 +67,31 @@ jobs:
           token: ${{ secrets[steps.token.outputs.name] }}
           path: x
           lfs: false
+      # Where the target app's web page and its servers answer from this runner (no Android): its page, the
+      # servers its scripts call, each one's address, answer and time. Saved privately; the public log says only
+      # how many answered.
+      - name: Network check of the target's servers
+        run: |
+          OUT="$RUNNER_TEMP/out/probe"; mkdir -p "$OUT"; P="$OUT/probe.txt"; UA='Mozilla/5.0 (Linux; Android 12; Mobile) AppleWebKit/537.36 Chrome/125 Mobile Safari/537.36'
+          SITE="$(head -2 recipe-e2e.txt | tail -1 | tr -d '[:space:]')"; [ -n "$SITE" ] && echo "$SITE" | grep -Eq '^https://[A-Za-z0-9.-]+/?$' || SITE=https://www.win379.com
+          echo "runner IP country: $(curl -s -m 10 https://ipinfo.io/country || echo ?)" >> "$P"
+          curl -sSL -m 30 -A "$UA" -o "$OUT/index.html" -w "page %{http_code} %{size_download} B %{time_total}s\n" "$SITE" >> "$P" 2>&1 || echo "page: failed" >> "$P"
+          for js in $(grep -oE 'src="[^"]+\.js[^"]*"' "$OUT/index.html" | sed 's/src="//;s/"$//' | head -8); do
+            case "$js" in http*) u="$js";; /*) u="$SITE$js";; *) u="$SITE/$js";; esac
+            curl -sSL -m 30 -A "$UA" -o "$OUT/$(basename "${js%%\?*}")" "$u" 2>/dev/null
+          done
+          HOSTS="$(cat "$OUT"/*.js "$OUT/index.html" 2>/dev/null | grep -oE 'https?://[A-Za-z0-9._-]+(:[0-9]+)?' | sort -u | grep -viE 'w3.org|google|facebook|github|cdn|jsdelivr|unpkg|apple|microsoft|mozilla|schema|example|localhost' | head -30)"
+          echo "servers named in its scripts:" >> "$P"; echo "$HOSTS" | sed 's/^/  /' >> "$P"
+          grep -ohE '"/?(api|user|member|auth|login|guest)[A-Za-z0-9/_-]{2,40}"' "$OUT"/*.js 2>/dev/null | sort -u | head -40 | sed 's/^/  path /' >> "$P"
+          N=0
+          for h in $HOSTS; do
+            r=$(curl -s -o /dev/null -m 15 -A "$UA" -w "%{http_code} %{remote_ip} %{time_total}s" "$h/" 2>&1); echo "  $h -> $r" >> "$P"
+            case "$r" in 000*) ;; *) N=$((N+1));; esac
+          done
+          echo "Network check: $(echo "$HOSTS" | grep -c .) servers named, $N answered (details in the private results)"
+          [ "${RC_PROBE:-0}" = 1 ] && echo "RC=0" >> "$GITHUB_ENV" || true
       - name: Start Android (Redroid, arm64)
+        if: ${{ !contains(steps.what.outputs.ref, 'probe-only') && env.RC_PROBE != '1' }}
         run: |
           sudo apt-get update -qq >/dev/null
           sudo apt-get install -y -qq adb aapt "linux-modules-extra-$(uname -r)" >/dev/null 2>&1 || sudo apt-get install -y -qq adb aapt >/dev/null
@@ -82,6 +107,7 @@ jobs:
           [ "$(adb -s localhost:6001 shell getprop sys.boot_completed | tr -d '\r')" = 1 ] || { echo "::error::Android did not boot"; exit 1; }
           echo "PASS Android booted ($(adb -s localhost:6001 shell getprop ro.build.version.release | tr -d '\r'))"
       - name: The automation file, end to end
+        if: env.RC_PROBE != '1'
         run: |
           OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT"; I=x/e2e
           WAIT_SEC=$((RC_MIN * 60)) RC_NEW=$RC_NEW RC_OLD=$RC_OLD bash x/scripts/test_recipe.sh localhost:6001 $I/space.apk $I/target.apk $I/app.apk $I/recipe.json "$OUT/phone1" > "$OUT/console1.txt" 2>&1; RC=$?
