@@ -8,6 +8,9 @@ name: Ads audit
 # allowed, to see what actually loads. Nothing is ever clicked.
 # With the line "ads: all-pages" in ads-audit.txt, every page is opened with real ads instead
 # (for an occasional review run; not for a schedule).
+# After the placement check, every run uses the tools like a person for each site's
+# interactMinutes (70 on hashlib.in): random text, every option, Auto Update off and the action
+# button, random files, answers checked. Ads stay blocked while the tools are used.
 # Nothing of the results is public: the scripts come from branch "ads-audit" of the private
 # repository, the report and screenshots go to its branch "ads-audit-results" (one folder
 # per run under runs/), and this log shows only PASS / FAIL lines with counts.
@@ -105,7 +108,7 @@ jobs:
     name: ${{ matrix.site }} on ${{ matrix.device }}
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
@@ -141,6 +144,7 @@ jobs:
           AUDIT_FORCE_CHROMIUM: ${{ steps.install.outputs.fallback }}
           AUDIT_LIVE: ${{ needs.plan.outputs.live }}
           AUDIT_SCREENSHOTS: ${{ needs.plan.outputs.shots }}
+          AUDIT_INTERACT: '1'
         run: |
           node audit.cjs "$RUNNER_TEMP/out" "${{ matrix.site }}" "${{ matrix.device }}" > "$RUNNER_TEMP/console.txt" 2>&1 || true
           cp "$RUNNER_TEMP/console.txt" "$RUNNER_TEMP/out/console.txt"
