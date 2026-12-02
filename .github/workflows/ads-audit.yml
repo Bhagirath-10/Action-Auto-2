@@ -24,11 +24,16 @@ on:
     paths:
       - ads-audit.txt
       - .github/workflows/ads-audit.yml
-  # Every 2 hours (a schedule runs only from the copy of this file on the default branch).
-  # Scheduled rounds: three new random devices per site, ads blocked on every page,
-  # screenshots only of the home page and pages with a problem.
+  # Rounds run back to back: when one finishes, its last job starts the next one, until
+  # ads-audit.txt (branch ads-audit) holds the line "loop: off" or a run is cancelled.
+  # The schedule every 2 hours restarts the loop if it ever breaks (a schedule runs only
+  # from the copy of this file on the default branch). Looping and scheduled rounds:
+  # three new random devices per site, ads blocked on every page, screenshots only of
+  # the home page and pages with a problem.
   schedule:
     - cron: '23 */2 * * *'
+  # Started by the previous round (back-to-back rounds), or by hand from the Actions tab.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -85,13 +90,13 @@ jobs:
           sparse-checkout: ads-audit.txt
           sparse-checkout-cone-mode: false
       # ads-audit.txt may hold "devices: all" or "devices: random" (default), and
-      # "ads: all-pages", "ads: key-pages" (default) or "ads: none". Scheduled rounds always
-      # use random devices and "ads: none".
+      # "ads: all-pages", "ads: key-pages" (default) or "ads: none". Looping and scheduled
+      # rounds always use random devices and "ads: none".
       - name: Pick the devices (three random per site, or all)
         id: pick
         run: |
           MODE=random; LIVE=key; SHOTS=sample
-          if [ "${{ github.event_name }}" = "schedule" ]; then
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             LIVE=none; SHOTS=issues
           elif [ -f pub/ads-audit.txt ]; then
             grep -qiE '^devices:[[:space:]]*all[[:space:]]*$' pub/ads-audit.txt && MODE=all
@@ -211,3 +216,28 @@ jobs:
           [ -f "$RUNNER_TEMP/public.txt" ] || { echo "FAIL no report"; exit 1; }
           cat "$RUNNER_TEMP/public.txt" | tee -a "$GITHUB_STEP_SUMMARY"
           ! grep -q '^FAIL' "$RUNNER_TEMP/public.txt"
+
+  # Back-to-back rounds: start the next one, unless the loop is switched off.
+  next:
+    name: start the next round
+    needs: [plan, report]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ads-audit
+          sparse-checkout: ads-audit.txt
+          sparse-checkout-cone-mode: false
+      - name: Start the next round (unless the loop is switched off in ads-audit.txt)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if grep -qiE '^loop:[[:space:]]*off[[:space:]]*$' ads-audit.txt; then echo "The loop is off: no next round."; exit 0; fi
+          sleep 30
+          gh api -X POST "repos/${{ github.repository }}/actions/workflows/ads-audit.yml/dispatches" -f ref="${{ github.event.repository.default_branch }}" > /dev/null
+          echo "Next round started."
