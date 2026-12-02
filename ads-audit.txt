@@ -1,11 +1,13 @@
-run 9: tools used like a person (about 80 minutes)
+run 10: back-to-back rounds start here
 devices: random
 ads: key-pages
+loop: on
 
 Change the first line of this file to start a new ads audit run.
 devices: "all" audits all eight devices per site; "random" picks three (one desktop or
   laptop, one tablet, one phone).
 ads: "all-pages" opens every page with real ads allowed (occasional review only);
   "key-pages" blocks ads everywhere except a few key pages per site; "none" blocks them everywhere.
-The workflow also runs by itself every 2 hours (3 random devices per site, ads blocked).
+loop: "on" runs rounds back to back (each starts the next); "off" stops after the current round.
+The looping rounds, and a backup run every 2 hours, use 3 random devices per site with ads blocked.
 Nothing is ever clicked. Results: private repository, branch ads-audit-results, folder runs/.
