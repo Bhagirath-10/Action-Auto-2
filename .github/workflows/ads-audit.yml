@@ -24,16 +24,25 @@ on:
     paths:
       - ads-audit.txt
       - .github/workflows/ads-audit.yml
-  # Rounds run back to back: when one finishes, its last job starts the next one, until
-  # ads-audit.txt (branch ads-audit) holds the line "loop: off" or a run is cancelled.
-  # The schedule every 2 hours restarts the loop if it ever breaks (a schedule runs only
-  # from the copy of this file on the default branch). Looping and scheduled rounds:
-  # three new random devices per site, ads blocked on every page, screenshots only of
-  # the home page and pages with a problem.
+  # Daily rounds inside the hours in ads-audit.txt (branch ads-audit), "hours: 09:00-17:30"
+  # India time by default: the first round starts at 09:00, each round starts the next one
+  # when it finishes, and no round starts unless it can finish by the end time (a round takes
+  # about 85 minutes). "loop: off" in ads-audit.txt stops all of it, the daily start too.
+  # A schedule runs only from the copy of this file on the default branch. Cron is UTC:
+  # 03:30 UTC = 09:00 IST (daily start); 07:30 UTC = 13:00 IST restarts the loop if it broke.
+  # Looping and scheduled rounds: three new random devices per site, ads blocked on every
+  # page, screenshots only of the home page and pages with a problem.
   schedule:
-    - cron: '23 */2 * * *'
-  # Started by the previous round (back-to-back rounds), or by hand from the Actions tab.
+    - cron: '30 3 * * *'
+    - cron: '30 7 * * *'
+  # Started by the previous round (reason "loop", daily hours apply), or by hand from the
+  # Actions tab (reason "manual": starts at once, whatever the time).
   workflow_dispatch:
+    inputs:
+      reason:
+        description: 'manual = start now; loop = started by the previous round (daily hours apply)'
+        required: false
+        default: manual
 
 permissions:
   contents: read
@@ -58,7 +67,37 @@ jobs:
       live: ${{ steps.pick.outputs.live }}
       shots: ${{ steps.pick.outputs.shots }}
       stamp: ${{ steps.pick.outputs.stamp }}
+      go: ${{ steps.window.outputs.go }}
     steps:
+      # Daily hours and the loop switch, read from ads-audit.txt on branch ads-audit. Rounds
+      # from the schedule or from the previous round start only inside the hours; a push or a
+      # manual start from the Actions tab always runs.
+      - uses: actions/checkout@v4
+        with:
+          ref: ads-audit
+          path: ctl
+          sparse-checkout: ads-audit.txt
+          sparse-checkout-cone-mode: false
+      - name: Check the daily hours
+        id: window
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ] && [ "${{ inputs.reason }}" != "loop" ]; then
+            echo "Started by ${{ github.event_name }}: runs now."; echo "go=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if grep -qiE '^loop:[[:space:]]*off[[:space:]]*$' ctl/ads-audit.txt; then
+            echo "loop: off in ads-audit.txt: no round."; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          HOURS=$(grep -iE '^hours:' ctl/ads-audit.txt | head -1 | sed -E 's/^[Hh][Oo][Uu][Rr][Ss]:[[:space:]]*//' | tr -d '[:space:]')
+          echo "$HOURS" | grep -qE '^[0-9]{1,2}:[0-9]{2}-[0-9]{1,2}:[0-9]{2}$' || HOURS=09:00-17:30
+          mins() { local h=${1%:*} m=${1#*:}; echo $((10#$h * 60 + 10#$m)); }
+          NOW=$(TZ=Asia/Kolkata date +%H:%M)
+          N=$(mins "$NOW"); S=$(mins "${HOURS%-*}"); E=$(mins "${HOURS#*-}")
+          # A round takes about 85 minutes: start it only if it ends by the end time.
+          if [ "$N" -ge $((S - 5)) ] && [ $((N + 85)) -le "$E" ]; then
+            echo "India time $NOW, hours $HOURS: round starts."; echo "go=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "India time $NOW, hours $HOURS: outside the hours, no round."; echo "go=false" >> "$GITHUB_OUTPUT"
+          fi
       # Same token choice as the other workflows here: the first secret that can read the
       # private repository is used. Only secret names are printed.
       - name: Pick a token for the private repository
@@ -112,6 +151,7 @@ jobs:
   audit:
     name: ${{ matrix.site }} on ${{ matrix.device }}
     needs: plan
+    if: needs.plan.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
@@ -182,7 +222,7 @@ jobs:
   report:
     name: report
     needs: [plan, audit]
-    if: always() && needs.plan.result == 'success'
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -217,11 +257,12 @@ jobs:
           cat "$RUNNER_TEMP/public.txt" | tee -a "$GITHUB_STEP_SUMMARY"
           ! grep -q '^FAIL' "$RUNNER_TEMP/public.txt"
 
-  # Back-to-back rounds: start the next one, unless the loop is switched off.
+  # Back-to-back rounds: start the next one (its plan job checks the loop switch and the
+  # daily hours, so outside the hours it ends at once without auditing anything).
   next:
     name: start the next round
     needs: [plan, report]
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.go == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -239,5 +280,11 @@ jobs:
         run: |
           if grep -qiE '^loop:[[:space:]]*off[[:space:]]*$' ads-audit.txt; then echo "The loop is off: no next round."; exit 0; fi
           sleep 30
-          gh api -X POST "repos/${{ github.repository }}/actions/workflows/ads-audit.yml/dispatches" -f ref="${{ github.event.repository.default_branch }}" > /dev/null
+          HOURS=$(grep -iE '^hours:' ads-audit.txt | head -1 | sed -E 's/^[Hh][Oo][Uu][Rr][Ss]:[[:space:]]*//' | tr -d '[:space:]')
+          echo "$HOURS" | grep -qE '^[0-9]{1,2}:[0-9]{2}-[0-9]{1,2}:[0-9]{2}$' || HOURS=09:00-17:30
+          mins() { local h=${1%:*} m=${1#*:}; echo $((10#$h * 60 + 10#$m)); }
+          NOW=$(TZ=Asia/Kolkata date +%H:%M); E=$(mins "${HOURS#*-}")
+          if [ $(( $(mins "$NOW") + 85 )) -gt "$E" ]; then echo "India time $NOW: no time for another round before ${HOURS#*-}. Next round: tomorrow ${HOURS%-*}."; exit 0; fi
+          sleep 30
+          gh api -X POST "repos/${{ github.repository }}/actions/workflows/ads-audit.yml/dispatches" -f ref="${{ github.event.repository.default_branch }}" -f "inputs[reason]=loop" > /dev/null
           echo "Next round started."
