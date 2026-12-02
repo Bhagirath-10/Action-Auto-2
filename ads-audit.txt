@@ -1,4 +1,4 @@
-run 8: start of the 2-hourly schedule
+run 9: tools used like a person (about 80 minutes)
 devices: random
 ads: key-pages
 
