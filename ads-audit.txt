@@ -2,12 +2,15 @@ run 10: back-to-back rounds start here
 devices: random
 ads: key-pages
 loop: on
+hours: 09:00-17:30
 
 Change the first line of this file to start a new ads audit run.
 devices: "all" audits all eight devices per site; "random" picks three (one desktop or
   laptop, one tablet, one phone).
 ads: "all-pages" opens every page with real ads allowed (occasional review only);
   "key-pages" blocks ads everywhere except a few key pages per site; "none" blocks them everywhere.
-loop: "on" runs rounds back to back (each starts the next); "off" stops after the current round.
-The looping rounds, and a backup run every 2 hours, use 3 random devices per site with ads blocked.
+loop: "on" runs rounds every day inside "hours"; "off" stops them (the current round finishes).
+hours: India time. The first round starts at the start time, each round starts the next one, and
+  no round starts unless it can finish by the end time (a round takes about 85 minutes).
+These daily rounds use 3 random devices per site with ads blocked.
 Nothing is ever clicked. Results: private repository, branch ads-audit-results, folder runs/.
