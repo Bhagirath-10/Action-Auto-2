@@ -1,0 +1,209 @@
+name: Ads audit
+
+# Audits the ads on our sites: every page, on three random devices per site (one desktop or
+# laptop, one tablet, one phone), six audits in parallel; or on all eight devices per site
+# when ads-audit.txt holds the line "devices: all".
+# Every page is audited in safe mode: ad networks and analytics are blocked, so it creates no
+# ad impressions or visits. A few key pages per site are then opened once more with real ads
+# allowed, to see what actually loads. Nothing is ever clicked.
+# With the line "ads: all-pages" in ads-audit.txt, every page is opened with real ads instead
+# (for an occasional review run; not for a schedule).
+# Nothing of the results is public: the scripts come from branch "ads-audit" of the private
+# repository, the report and screenshots go to its branch "ads-audit-results" (one folder
+# per run under runs/), and this log shows only PASS / FAIL lines with counts.
+# Runs when ads-audit.txt changes on this branch (change its first line to start a run).
+# Secrets: MULTISPACE_REPO_TOKEN, PRIVATE_REPO_TOKEN or NEXORA_REPO_TOKEN, as in the other workflows here;
+# the first one that can read the private repository is used.
+
+on:
+  push:
+    branches: [ads-audit]
+    paths:
+      - ads-audit.txt
+      - .github/workflows/ads-audit.yml
+  # Every 2 hours (a schedule runs only from the copy of this file on the default branch).
+  # Scheduled rounds: three new random devices per site, ads blocked on every page,
+  # screenshots only of the home page and pages with a problem.
+  schedule:
+    - cron: '23 */2 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ads-audit
+  cancel-in-progress: false
+
+env:
+  PRIVATE_REPO: Bhagirath-10/game-auto-2
+  SCRIPT_REF: ads-audit
+  RESULTS_BRANCH: ads-audit-results
+
+jobs:
+  plan:
+    name: pick devices
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      token: ${{ steps.token.outputs.name }}
+      matrix: ${{ steps.pick.outputs.matrix }}
+      live: ${{ steps.pick.outputs.live }}
+      shots: ${{ steps.pick.outputs.shots }}
+      stamp: ${{ steps.pick.outputs.stamp }}
+    steps:
+      # Same token choice as the other workflows here: the first secret that can read the
+      # private repository is used. Only secret names are printed.
+      - name: Pick a token for the private repository
+        id: token
+        env:
+          MULTISPACE_REPO_TOKEN: ${{ secrets.MULTISPACE_REPO_TOKEN }}
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          NEXORA_REPO_TOKEN: ${{ secrets.NEXORA_REPO_TOKEN }}
+        run: |
+          for n in MULTISPACE_REPO_TOKEN PRIVATE_REPO_TOKEN NEXORA_REPO_TOKEN; do
+            v="${!n}"
+            if [ -z "$v" ]; then echo "$n: not set"; continue; fi
+            if git ls-remote --exit-code "https://x-access-token:${v}@github.com/${PRIVATE_REPO}.git" "refs/heads/${SCRIPT_REF}" > /dev/null 2>&1; then
+              echo "Using $n"; echo "name=$n" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            echo "$n: set, but it cannot read the private repository"
+          done
+          echo "::error::No token secret can read the private repository."; exit 1
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ env.SCRIPT_REF }}
+          token: ${{ secrets[steps.token.outputs.name] }}
+          sparse-checkout: ads-audit
+      - uses: actions/checkout@v4
+        if: github.event_name != 'schedule'
+        with:
+          path: pub
+          sparse-checkout: ads-audit.txt
+          sparse-checkout-cone-mode: false
+      # ads-audit.txt may hold "devices: all" or "devices: random" (default), and
+      # "ads: all-pages", "ads: key-pages" (default) or "ads: none". Scheduled rounds always
+      # use random devices and "ads: none".
+      - name: Pick the devices (three random per site, or all)
+        id: pick
+        run: |
+          MODE=random; LIVE=key; SHOTS=sample
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            LIVE=none; SHOTS=issues
+          elif [ -f pub/ads-audit.txt ]; then
+            grep -qiE '^devices:[[:space:]]*all[[:space:]]*$' pub/ads-audit.txt && MODE=all
+            grep -qiE '^ads:[[:space:]]*all-pages[[:space:]]*$' pub/ads-audit.txt && LIVE=all
+            grep -qiE '^ads:[[:space:]]*none[[:space:]]*$' pub/ads-audit.txt && LIVE=none
+          fi
+          echo "Devices: $MODE, real ads: $LIVE, screenshots: $SHOTS"
+          echo "live=$LIVE" >> "$GITHUB_OUTPUT"
+          echo "shots=$SHOTS" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(node ads-audit/plan.cjs "$MODE")" >> "$GITHUB_OUTPUT"
+          echo "stamp=$(TZ=Asia/Kolkata date +%Y%m%d-%H%M%S)-run${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+
+  audit:
+    name: ${{ matrix.site }} on ${{ matrix.device }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ env.SCRIPT_REF }}
+          token: ${{ secrets[needs.plan.outputs.token] }}
+          sparse-checkout: ads-audit
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Install output goes to the private results only. Apple devices use WebKit (Safari); if
+      # it cannot be installed, Chromium is used with that device's screen and browser identity.
+      - name: Install the browser
+        id: install
+        working-directory: ads-audit
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          npm init -y > /dev/null
+          npm install playwright@1.63.0 > "$RUNNER_TEMP/out/install.txt" 2>&1
+          if npx playwright install --with-deps ${{ matrix.engine }} >> "$RUNNER_TEMP/out/install.txt" 2>&1; then
+            echo "Browser: ${{ matrix.engine }}"
+          else
+            echo "Browser: ${{ matrix.engine }} could not be installed, using chromium" | tee -a "$RUNNER_TEMP/out/install.txt"
+            npx playwright install --with-deps chromium >> "$RUNNER_TEMP/out/install.txt" 2>&1
+            echo "fallback=1" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Audit every page (nothing is clicked)
+        working-directory: ads-audit
+        env:
+          AUDIT_FORCE_CHROMIUM: ${{ steps.install.outputs.fallback }}
+          AUDIT_LIVE: ${{ needs.plan.outputs.live }}
+          AUDIT_SCREENSHOTS: ${{ needs.plan.outputs.shots }}
+        run: |
+          node audit.cjs "$RUNNER_TEMP/out" "${{ matrix.site }}" "${{ matrix.device }}" > "$RUNNER_TEMP/console.txt" 2>&1 || true
+          cp "$RUNNER_TEMP/console.txt" "$RUNNER_TEMP/out/console.txt"
+          grep -E '^(PASS|FAIL) ' "$RUNNER_TEMP/console.txt" | tail -1 | tee "$RUNNER_TEMP/line.txt" || true
+          [ -s "$RUNNER_TEMP/line.txt" ] || echo "FAIL ${{ matrix.site }} ${{ matrix.device }}: the audit did not finish (details in the private results)" | tee "$RUNNER_TEMP/line.txt"
+      - name: Results to the private repository
+        if: always()
+        env:
+          TOKEN: ${{ secrets[needs.plan.outputs.token] }}
+          DEST: runs/${{ needs.plan.outputs.stamp }}/${{ matrix.site }}/${{ matrix.device }}
+        run: |
+          [ -d "$RUNNER_TEMP/out" ] || exit 0
+          # The audits push to the same branch, so fetch again and retry when another got in first.
+          for try in $(seq 1 25); do
+            rm -rf "$RUNNER_TEMP/res" && mkdir -p "$RUNNER_TEMP/res" && cd "$RUNNER_TEMP/res"
+            git init -q
+            git remote add origin "https://x-access-token:${TOKEN}@github.com/${PRIVATE_REPO}.git"
+            if git fetch -q --depth 1 origin "$RESULTS_BRANCH" 2>/dev/null; then git checkout -q -b r FETCH_HEAD; else git checkout -q --orphan r; fi
+            mkdir -p "$DEST" && cp -r "$RUNNER_TEMP/out"/. "$DEST"/
+            git add -A
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Ads audit: ${{ matrix.site }} on ${{ matrix.device }} (${{ needs.plan.outputs.stamp }})"
+            if git push -q origin "HEAD:$RESULTS_BRANCH" 2>/dev/null; then echo "Saved to the private repository"; exit 0; fi
+            sleep $((RANDOM % 20 + 5))
+          done
+          echo "::error::Could not save the results to the private repository."; exit 1
+      - name: Fail if the audit failed
+        if: always()
+        run: grep -q '^PASS' "$RUNNER_TEMP/line.txt"
+
+  report:
+    name: report
+    needs: [plan, audit]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ env.SCRIPT_REF }}
+          token: ${{ secrets[needs.plan.outputs.token] }}
+          sparse-checkout: ads-audit
+      - name: Build the report and save it to the private repository
+        env:
+          TOKEN: ${{ secrets[needs.plan.outputs.token] }}
+          STAMP: ${{ needs.plan.outputs.stamp }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/res" && cd "$RUNNER_TEMP/res"
+          git init -q
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${PRIVATE_REPO}.git"
+          git fetch -q --depth 1 origin "$RESULTS_BRANCH" 2>/dev/null || { echo "FAIL no audit results were saved" | tee "$RUNNER_TEMP/public.txt"; exit 0; }
+          git checkout -q -b r FETCH_HEAD
+          mkdir -p "runs/$STAMP"
+          node "$GITHUB_WORKSPACE/ads-audit/report.cjs" "runs/$STAMP" > "$RUNNER_TEMP/public.txt" 2> "runs/$STAMP/report-errors.txt" || echo "FAIL the report could not be built (details in the private results)" >> "$RUNNER_TEMP/public.txt"
+          [ -s "runs/$STAMP/report-errors.txt" ] || rm -f "runs/$STAMP/report-errors.txt"
+          [ -f README.md ] || printf '# Ads audit results\n\nOne folder per run under `runs/`. Newest last.\n\n' > README.md
+          echo "- [$STAMP](runs/$STAMP/REPORT.md)" >> README.md
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Ads audit report $STAMP"
+          git push -q origin "HEAD:$RESULTS_BRANCH" 2>/dev/null && echo "Report saved to runs/$STAMP of the private repository"
+      - name: Result (counts only)
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/public.txt" ] || { echo "FAIL no report"; exit 1; }
+          cat "$RUNNER_TEMP/public.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          ! grep -q '^FAIL' "$RUNNER_TEMP/public.txt"
