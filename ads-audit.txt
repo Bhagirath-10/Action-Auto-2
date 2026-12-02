@@ -1,4 +1,4 @@
-run 7: Synoventum at its real address; why ad spots stay empty
+run 8: start of the 2-hourly schedule
 devices: random
 ads: key-pages
 
@@ -6,5 +6,6 @@ Change the first line of this file to start a new ads audit run.
 devices: "all" audits all eight devices per site; "random" picks three (one desktop or
   laptop, one tablet, one phone).
 ads: "all-pages" opens every page with real ads allowed (occasional review only);
-  "key-pages" blocks ads everywhere except a few key pages per site.
+  "key-pages" blocks ads everywhere except a few key pages per site; "none" blocks them everywhere.
+The workflow also runs by itself every 2 hours (3 random devices per site, ads blocked).
 Nothing is ever clicked. Results: private repository, branch ads-audit-results, folder runs/.

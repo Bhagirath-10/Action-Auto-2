@@ -21,6 +21,11 @@ on:
     paths:
       - ads-audit.txt
       - .github/workflows/ads-audit.yml
+  # Every 2 hours (a schedule runs only from the copy of this file on the default branch).
+  # Scheduled rounds: three new random devices per site, ads blocked on every page,
+  # screenshots only of the home page and pages with a problem.
+  schedule:
+    - cron: '23 */2 * * *'
 
 permissions:
   contents: read
@@ -43,6 +48,7 @@ jobs:
       token: ${{ steps.token.outputs.name }}
       matrix: ${{ steps.pick.outputs.matrix }}
       live: ${{ steps.pick.outputs.live }}
+      shots: ${{ steps.pick.outputs.shots }}
       stamp: ${{ steps.pick.outputs.stamp }}
     steps:
       # Same token choice as the other workflows here: the first secret that can read the
@@ -70,22 +76,28 @@ jobs:
           token: ${{ secrets[steps.token.outputs.name] }}
           sparse-checkout: ads-audit
       - uses: actions/checkout@v4
+        if: github.event_name != 'schedule'
         with:
           path: pub
           sparse-checkout: ads-audit.txt
           sparse-checkout-cone-mode: false
       # ads-audit.txt may hold "devices: all" or "devices: random" (default), and
-      # "ads: all-pages" or "ads: key-pages" (default).
+      # "ads: all-pages", "ads: key-pages" (default) or "ads: none". Scheduled rounds always
+      # use random devices and "ads: none".
       - name: Pick the devices (three random per site, or all)
         id: pick
         run: |
-          MODE=random
-          grep -qiE '^devices:[[:space:]]*all[[:space:]]*$' pub/ads-audit.txt && MODE=all
-          echo "Devices: $MODE"
-          LIVE=key
-          grep -qiE '^ads:[[:space:]]*all-pages[[:space:]]*$' pub/ads-audit.txt && LIVE=all
-          echo "Real ads: $LIVE pages"
+          MODE=random; LIVE=key; SHOTS=sample
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            LIVE=none; SHOTS=issues
+          elif [ -f pub/ads-audit.txt ]; then
+            grep -qiE '^devices:[[:space:]]*all[[:space:]]*$' pub/ads-audit.txt && MODE=all
+            grep -qiE '^ads:[[:space:]]*all-pages[[:space:]]*$' pub/ads-audit.txt && LIVE=all
+            grep -qiE '^ads:[[:space:]]*none[[:space:]]*$' pub/ads-audit.txt && LIVE=none
+          fi
+          echo "Devices: $MODE, real ads: $LIVE, screenshots: $SHOTS"
           echo "live=$LIVE" >> "$GITHUB_OUTPUT"
+          echo "shots=$SHOTS" >> "$GITHUB_OUTPUT"
           echo "matrix=$(node ads-audit/plan.cjs "$MODE")" >> "$GITHUB_OUTPUT"
           echo "stamp=$(TZ=Asia/Kolkata date +%Y%m%d-%H%M%S)-run${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
 
@@ -128,6 +140,7 @@ jobs:
         env:
           AUDIT_FORCE_CHROMIUM: ${{ steps.install.outputs.fallback }}
           AUDIT_LIVE: ${{ needs.plan.outputs.live }}
+          AUDIT_SCREENSHOTS: ${{ needs.plan.outputs.shots }}
         run: |
           node audit.cjs "$RUNNER_TEMP/out" "${{ matrix.site }}" "${{ matrix.device }}" > "$RUNNER_TEMP/console.txt" 2>&1 || true
           cp "$RUNNER_TEMP/console.txt" "$RUNNER_TEMP/out/console.txt"
