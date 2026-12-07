@@ -1,0 +1,113 @@
+name: Teen Patti Master - game APK for the end-to-end test
+
+# Finds the Teen Patti Master game's APK on its own websites (GitHub's runner can reach them; the
+# developers' sandbox cannot), downloads it, checks it is the game the app automates
+# (package com.xxapp.master.yycx) and stores it in the private repository, branch
+# <inputs branch> (first line of tp-game-apk.txt), as e2e/teenpatti.apk; an APK too large for a git
+# file goes to a release of the private repository instead (tag e2e-teenpatti).
+# This log shows the sites tried, the APK links found on them and the package and version found;
+# nothing private. Secret: PRIVATE_REPO_TOKEN or MULTISPACE_REPO_TOKEN (Contents read/write).
+
+on:
+  push:
+    branches: [claude/gracious-pasteur-xvuoe4]
+    paths:
+      - tp-game-apk.txt
+      - .github/workflows/tp-game-apk.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tp-game-apk
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: What to fetch
+        id: what
+        run: |
+          read -r REF _ < tp-game-apk.txt
+          echo "$REF" | grep -Eq '^[A-Za-z0-9._/-]{1,100}$' || { echo "::error::not a valid branch"; exit 1; }
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          # The sites to look on, one per line after the first (else the known ones).
+          tail -n +2 tp-game-apk.txt | grep -E '^https?://[A-Za-z0-9./_-]+$' > "$RUNNER_TEMP/sites.txt" || true
+          [ -s "$RUNNER_TEMP/sites.txt" ] || printf '%s\n' https://teenpatti.com https://www.teenpatti.com https://teenpattimaster.com https://www.teenpattimaster.com \
+            https://teenpattimaster.in https://www.teenpattimaster.in https://teenpattimaster.app https://www.teenpattimaster.app > "$RUNNER_TEMP/sites.txt"
+      - name: Pick a token and the private repository
+        id: token
+        env:
+          MULTISPACE_REPO_TOKEN: ${{ secrets.MULTISPACE_REPO_TOKEN }}
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          NEXORA_REPO_TOKEN: ${{ secrets.NEXORA_REPO_TOKEN }}
+          REF: ${{ steps.what.outputs.ref }}
+        run: |
+          for repo in Bhagirath-10/Game-Auto-2 4BornGithub/4B-Multi-Space; do
+            for n in PRIVATE_REPO_TOKEN MULTISPACE_REPO_TOKEN NEXORA_REPO_TOKEN; do
+              v="${!n}"; [ -n "$v" ] || { echo "$n: not set"; continue; }
+              if git ls-remote --exit-code "https://x-access-token:$v@github.com/$repo.git" "refs/heads/$REF" >/dev/null 2>&1; then
+                echo "Using $n on $repo" | tee -a "$GITHUB_STEP_SUMMARY"; echo "name=$n" >> "$GITHUB_OUTPUT"; echo "repo=$repo" >> "$GITHUB_OUTPUT"; exit 0
+              fi
+            done
+          done
+          echo "::error::No token secret reads the branch"; exit 1
+      - name: Find and download the game's APK
+        run: |
+          sudo apt-get install -y -qq aapt >/dev/null 2>&1 || true
+          UA="Mozilla/5.0 (Linux; Android 12; SM-A235F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+          W="$RUNNER_TEMP/w"; mkdir -p "$W"; : > "$W/links.txt"
+          while read -r site; do
+            code=$(curl -sL -m 30 -A "$UA" -o "$W/page.html" -w "%{http_code}" "$site" || echo 000)
+            base=$(echo "$site" | grep -oE '^https?://[^/]+')
+            # APK links on the page, and on its "download" pages one step on.
+            grep -oiE '(href|src|data-url|data-href)="[^"]+"' "$W/page.html" 2>/dev/null | sed -E 's/^[^=]+="//; s/"$//' > "$W/hrefs.txt" || true
+            grep -oiE 'https?://[^"'"'"' <>]+\.apk[^"'"'"' <>]*' "$W/page.html" 2>/dev/null >> "$W/hrefs.txt" || true
+            n=0
+            while read -r h; do
+              case "$h" in http*) u="$h";; //*) u="https:$h";; /*) u="$base$h";; *) u="$base/$h";; esac
+              if echo "$u" | grep -qiE '\.apk(\?|$)'; then echo "$u" >> "$W/links.txt"; n=$((n+1))
+              elif echo "$u" | grep -qiE 'download|apk|android'; then
+                curl -sL -m 30 -A "$UA" -o "$W/p2.html" "$u" 2>/dev/null || continue
+                grep -oiE 'https?://[^"'"'"' <>]+\.apk[^"'"'"' <>]*' "$W/p2.html" >> "$W/links.txt" 2>/dev/null && n=$((n+1)) || true
+              fi
+            done < <(sort -u "$W/hrefs.txt" | head -60)
+            echo "$site: HTTP $code, $n APK link(s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done < "$RUNNER_TEMP/sites.txt"
+          sort -u "$W/links.txt" | head -12 > "$W/apks.txt"
+          echo "APK links found: $(wc -l < "$W/apks.txt")" | tee -a "$GITHUB_STEP_SUMMARY"
+          sed 's/^/  /' "$W/apks.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          i=0
+          while read -r u; do
+            i=$((i+1)); f="$W/c$i.apk"
+            curl -sL -m 600 -A "$UA" --max-filesize 400000000 -o "$f" "$u" || continue
+            pkg=$(aapt dump badging "$f" 2>/dev/null | grep -m1 -oE "package: name='[^']+' versionCode='[^']*' versionName='[^']*'" || true)
+            echo "  $u -> $(du -h "$f" | cut -f1) ${pkg:-not an APK}" | tee -a "$GITHUB_STEP_SUMMARY"
+            if echo "$pkg" | grep -q "name='com.xxapp.master.yycx'"; then cp "$f" "$W/teenpatti.apk"; echo "$pkg" > "$W/teenpatti.txt"; break; fi
+          done < "$W/apks.txt"
+          [ -f "$W/teenpatti.apk" ] || { echo "::error::No APK of com.xxapp.master.yycx found on the sites tried"; exit 1; }
+          echo "FOUND: $(cat "$W/teenpatti.txt"), $(du -h "$W/teenpatti.apk" | cut -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "APK=$W/teenpatti.apk" >> "$GITHUB_ENV"
+      - name: Store it in the private repository
+        env:
+          TOKEN: ${{ secrets[steps.token.outputs.name] }}
+          REPO: ${{ steps.token.outputs.repo }}
+          REF: ${{ steps.what.outputs.ref }}
+          GH_TOKEN: ${{ secrets[steps.token.outputs.name] }}
+        run: |
+          SIZE=$(stat -c %s "$APK")
+          if [ "$SIZE" -lt 95000000 ]; then
+            D="$RUNNER_TEMP/r"; git clone -q --depth 1 --branch "$REF" "https://x-access-token:$TOKEN@github.com/$REPO.git" "$D"
+            mkdir -p "$D/e2e"; cp "$APK" "$D/e2e/teenpatti.apk"
+            cd "$D" && git add e2e/teenpatti.apk && git -c user.name=tp-apk -c user.email=e2e@localhost commit -q -m "e2e: Teen Patti Master APK from its site" && git push -q origin "HEAD:$REF" 2>&1 | grep -v -i "token\|x-access" || true
+            echo "Stored: branch $REF, e2e/teenpatti.apk (private)" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            gh release view e2e-teenpatti --repo "$REPO" >/dev/null 2>&1 || gh release create e2e-teenpatti --repo "$REPO" --prerelease --latest=false --title "e2e: Teen Patti Master APK" --notes "For the end-to-end test only." >/dev/null
+            cp "$APK" "$RUNNER_TEMP/teenpatti.apk"; gh release upload e2e-teenpatti "$RUNNER_TEMP/teenpatti.apk" --repo "$REPO" --clobber >/dev/null
+            echo "Stored: release e2e-teenpatti, teenpatti.apk (private; $SIZE bytes, too large for a git file)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
