@@ -96,7 +96,17 @@ jobs:
           cp manifest.json "${LABEL}_manifest.json"
           for name in $(jq -r '.parts[].name' manifest.json) "${LABEL}_HOW-TO-RESTORE.txt"; do
             echo "$name" | grep -Eq '^[A-Za-z0-9._-]+$' || { echo "::error::bad file name"; exit 1; }
-            curl -sf --retry 3 -H "x-ops-key: $KEY" -o "$name" "$SERVER/ops-files/$ID/$name" || { echo "::error::$name could not be downloaded"; exit 1; }
+            # A long transfer can be cut by the web proxy: go on from where it stopped (Range), up to 20 times.
+            want=$(jq -r --arg n "$name" '(.parts[] | select(.name == $n) | .bytes) // empty' manifest.json)
+            rm -f "$name"
+            for try in $(seq 1 20); do
+              curl -s --http1.1 -C - -H "x-ops-key: $KEY" -o "$name" "$SERVER/ops-files/$ID/$name" && [ -z "$want" ] && break
+              have=$(stat -c %s "$name" 2>/dev/null || echo 0)
+              [ -n "$want" ] && [ "$have" = "$want" ] && break
+              echo "  $name: $((have / 1048576)) MB so far, going on (try $try)"; sleep 5
+            done
+            [ -s "$name" ] || { echo "::error::$name could not be downloaded"; exit 1; }
+            [ -z "$want" ] || [ "$(stat -c %s "$name")" = "$want" ] || { echo "::error::$name: only part of it could be downloaded"; exit 1; }
           done
           for row in $(jq -r '.parts[] | "\(.name):\(.sha256):\(.bytes)"' manifest.json); do
             IFS=: read -r name want bytes <<< "$row"
