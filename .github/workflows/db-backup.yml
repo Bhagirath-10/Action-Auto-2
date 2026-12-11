@@ -1,0 +1,154 @@
+name: Game server - database backup to GitHub (and clean)
+
+# The game server's database backup, uploaded as a private release in 4BornGithub, then (if asked) the server told it
+# may clean (owner, 11 Dec: "when I say okay, back up the database to a private 4BornGithub release, then clean
+# everything but the users and the admin's settings").
+#
+# How it goes (backend/scripts/ops.js in the private repository):
+#   1. backend/ops/request.json on the private repository's main asks the server for a backup (with a one-time
+#      downloadKey); the server makes it on its next deploy: compressed, encrypted, split under 2 GB.
+#   2. db-backup.txt here (first line: "<request id> [clean] [keep=<days>] [audit]") starts this workflow: it waits
+#      for that backup, downloads it with the key, checks every checksum, creates the release (one per backup, named
+#      "Database backup · <date, time> IST") in 4BornGithub with a token stored here, and checks every file there.
+#   3. With "clean": it puts a clean request (naming the backup and its checksums) on the private repository's main;
+#      the server cleans only when every file of its backup is on GitHub with the right checksum.
+# This log shows only names, sizes and results: never a key, a token or anything from the database.
+
+on:
+  push:
+    branches: [claude/gracious-pasteur-xvuoe4]
+    paths: [db-backup.txt]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SERVER: https://4brummyhome.synoventum.us.cc/api/v1
+      PRIVATE: Bhagirath-10/Game-Auto-2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: What to do
+        id: what
+        run: |
+          read -r ID REST < db-backup.txt
+          echo "$ID" | grep -Eq '^[A-Za-z0-9._-]{3,60}$' || { echo "::error::bad request id"; exit 1; }
+          CLEAN=0; KEEP=0; AUDIT=0
+          for w in $REST; do case "$w" in clean) CLEAN=1;; audit) AUDIT=1;; keep=[0-9]*) KEEP="${w#keep=}";; esac; done
+          echo "id=$ID" >> "$GITHUB_OUTPUT"; echo "clean=$CLEAN" >> "$GITHUB_OUTPUT"; echo "keep=$KEEP" >> "$GITHUB_OUTPUT"; echo "audit=$AUDIT" >> "$GITHUB_OUTPUT"
+          echo "Request $ID · clean: $CLEAN · keep days: $KEEP · clear audit log: $AUDIT" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The request's key (from the private repository)
+        env:
+          T: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ID: ${{ steps.what.outputs.id }}
+        run: |
+          set +x
+          J=$(curl -sf -H "Authorization: Bearer $T" -H "Accept: application/vnd.github.raw" "https://api.github.com/repos/$PRIVATE/contents/backend/ops/request.json?ref=main") || { echo "::error::cannot read the request on the private repository"; exit 1; }
+          [ "$(echo "$J" | jq -r .id)" = "$ID" ] || { echo "::error::the private repository's request is not $ID"; exit 1; }
+          K=$(echo "$J" | jq -r '.downloadKey // empty')
+          echo "$K" | grep -Eq '^[a-f0-9]{64}$' || { echo "::error::the request has no downloadKey"; exit 1; }
+          echo "::add-mask::$K"
+          echo "KEY=$K" >> "$GITHUB_ENV"
+      - name: Wait for the server's backup (up to 60 minutes)
+        env:
+          ID: ${{ steps.what.outputs.id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/b"; M="$RUNNER_TEMP/b/manifest.json"
+          for i in $(seq 1 120); do
+            code=$(curl -s -o "$M" -w '%{http_code}' -H "x-ops-key: $KEY" "$SERVER/ops-files/$ID/manifest.json" || echo 000)
+            [ "$code" = 200 ] && break
+            [ $((i % 10)) = 1 ] && echo "waiting for the backup ($((i / 2)) min, last answer $code)"
+            sleep 30
+          done
+          [ "$code" = 200 ] || { echo "::error::the server's backup did not come within 60 minutes (see GET /support/ops)"; exit 1; }
+          echo "LABEL=$(jq -r .label "$M")" >> "$GITHUB_ENV"
+          echo "Backup $(jq -r .label "$M"): database $(jq -r '.dbBytes/1048576|floor' "$M") MB, $(jq -r '.rows.users // "?"' "$M") users, $(jq '.parts|length' "$M") part(s)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Download and check every file
+        env:
+          ID: ${{ steps.what.outputs.id }}
+        run: |
+          D="$RUNNER_TEMP/b"; M="$D/manifest.json"; cd "$D"
+          cp manifest.json "${LABEL}_manifest.json"
+          for name in $(jq -r '.parts[].name' manifest.json) "${LABEL}_HOW-TO-RESTORE.txt"; do
+            echo "$name" | grep -Eq '^[A-Za-z0-9._-]+$' || { echo "::error::bad file name"; exit 1; }
+            curl -sf --retry 3 -H "x-ops-key: $KEY" -o "$name" "$SERVER/ops-files/$ID/$name" || { echo "::error::$name could not be downloaded"; exit 1; }
+          done
+          for row in $(jq -r '.parts[] | "\(.name):\(.sha256):\(.bytes)"' manifest.json); do
+            IFS=: read -r name want bytes <<< "$row"
+            got=$(sha256sum "$name" | cut -d' ' -f1)
+            [ "$got" = "$want" ] && [ "$(stat -c %s "$name")" = "$bytes" ] || { echo "::error::$name: checksum or size does not match"; exit 1; }
+            echo "  $name: $((bytes / 1048576)) MB, checksum OK"
+          done
+          rm manifest.json
+          ls -l "$D" | tail -n +2 | awk '{print "  " $5 " bytes  " $9}'
+      - name: Pick the 4BornGithub repository and token
+        id: dest
+        env:
+          MULTISPACE_REPO_TOKEN: ${{ secrets.MULTISPACE_REPO_TOKEN }}
+          NEXORA_REPO_TOKEN: ${{ secrets.NEXORA_REPO_TOKEN }}
+          PROJECTS_TOKEN: ${{ secrets.PROJECTS_TOKEN }}
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          # The backups' own repository first; else the Space repository (a token known to write there).
+          for repo in 4BornGithub/4B-Rummy-Home 4BornGithub/4B-Multi-Space; do
+            for n in MULTISPACE_REPO_TOKEN NEXORA_REPO_TOKEN PROJECTS_TOKEN PRIVATE_REPO_TOKEN; do
+              v="${!n}"; [ -n "$v" ] || continue
+              r=$(curl -sf -H "Authorization: Bearer $v" "https://api.github.com/repos/$repo" || true)
+              if [ "$(echo "$r" | jq -r '.private and .permissions.push')" = true ]; then
+                echo "name=$n" >> "$GITHUB_OUTPUT"; echo "repo=$repo" >> "$GITHUB_OUTPUT"; echo "branch=$(echo "$r" | jq -r .default_branch)" >> "$GITHUB_OUTPUT"
+                echo "Uploading to $repo (private) with $n" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
+              fi
+            done
+          done
+          echo "::error::no stored token can write to a private 4BornGithub repository"; exit 1
+      - name: Create the release and check every file on GitHub
+        id: rel
+        env:
+          GH_TOKEN: ${{ secrets[steps.dest.outputs.name] }}
+          REPO: ${{ steps.dest.outputs.repo }}
+          BRANCH: ${{ steps.dest.outputs.branch }}
+        run: |
+          D="$RUNNER_TEMP/b"; M="$D/${LABEL}_manifest.json"
+          TAG="db-backup-${LABEL#game-db_}"; TAG="${TAG//_/-}"
+          TITLE="Database backup · $(jq -r .createdIst "$M")"
+          NOTES="Game server database: $(jq -r '.dbBytes/1048576|floor' "$M") MB, $(jq -r '.rows.users // "?"' "$M") users. Compressed and encrypted (AES-256-GCM). Download every part; see the HOW-TO-RESTORE file. The password is BACKUP_PASSPHRASE (else GATEWAY_KEYS_SECRET) in the game server's settings file."
+          gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 && { echo "::error::release $TAG exists already"; exit 1; }
+          gh release create "$TAG" "$D"/* --repo "$REPO" --target "$BRANCH" --prerelease --latest=false --title "$TITLE" --notes "$NOTES" >/dev/null
+          A=$(gh api "repos/$REPO/releases/tags/$TAG" --jq '[.assets[] | {name, size, digest}]')
+          files='[]'
+          for f in "$D"/*; do
+            name=$(basename "$f"); want=$(sha256sum "$f" | cut -d' ' -f1); size=$(stat -c %s "$f")
+            echo "$A" | jq -e --arg n "$name" --argjson s "$size" --arg d "sha256:$want" '.[] | select(.name == $n and .size == $s and (.digest == null or .digest == $d))' >/dev/null \
+              || { echo "::error::$name is not on the release with its size and checksum"; exit 1; }
+            files=$(echo "$files" | jq -c --arg n "$name" --arg s "$want" '. + [{name: $n, sha256: $s}]')
+          done
+          URL=$(gh api "repos/$REPO/releases/tags/$TAG" --jq .html_url)
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "$files" > "$RUNNER_TEMP/files.json"
+          echo "Release: $URL ($(echo "$files" | jq length) files, every one checked)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Tell the server it may clean
+        if: steps.what.outputs.clean == '1'
+        env:
+          T: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ID: ${{ steps.what.outputs.id }}
+          KEEP: ${{ steps.what.outputs.keep }}
+          AUDIT: ${{ steps.what.outputs.audit }}
+          URL: ${{ steps.rel.outputs.url }}
+        run: |
+          W="$RUNNER_TEMP/p"; git clone -q --depth 1 --branch main --filter=blob:none --sparse "https://x-access-token:$T@github.com/$PRIVATE.git" "$W" 2>&1 | grep -vi "token\|x-access" || true
+          cd "$W" && git sparse-checkout set backend/ops
+          jq -n --arg id "$ID-clean" --argjson keep "$KEEP" --argjson audit "$([ "$AUDIT" = 1 ] && echo true || echo false)" --arg label "$LABEL" --arg url "$URL" --slurpfile files "$RUNNER_TEMP/files.json" \
+            '{id: $id, action: "clean", keepDays: $keep, clearAudit: $audit, verified: {label: $label, release: $url, files: $files[0]}}' > backend/ops/request.json
+          git add backend/ops/request.json
+          git -c user.name=db-backup -c user.email=db-backup@localhost commit -q -m "ops: clean the database (backup $LABEL is on GitHub: $URL)"
+          if ! git push -q origin HEAD:main >"$RUNNER_TEMP/push.log" 2>&1; then grep -vi "token\|x-access" "$RUNNER_TEMP/push.log"; echo "::error::the clean request could not be pushed"; exit 1; fi
+          echo "Clean requested ($ID-clean): the server cleans on its next deploy, only if its backup's checksums match." | tee -a "$GITHUB_STEP_SUMMARY"
