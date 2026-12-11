@@ -47,17 +47,33 @@ jobs:
           echo "id=$ID" >> "$GITHUB_OUTPUT"; echo "clean=$CLEAN" >> "$GITHUB_OUTPUT"; echo "keep=$KEEP" >> "$GITHUB_OUTPUT"; echo "audit=$AUDIT" >> "$GITHUB_OUTPUT"
           echo "Request $ID · clean: $CLEAN · keep days: $KEEP · clear audit log: $AUDIT" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: The request's key (from the private repository)
+        id: priv
         env:
-          T: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          MULTISPACE_REPO_TOKEN: ${{ secrets.MULTISPACE_REPO_TOKEN }}
+          NEXORA_REPO_TOKEN: ${{ secrets.NEXORA_REPO_TOKEN }}
+          PRIVATE_REPO: ${{ secrets.PRIVATE_REPO }}
           ID: ${{ steps.what.outputs.id }}
         run: |
           set +x
-          J=$(curl -sf -H "Authorization: Bearer $T" -H "Accept: application/vnd.github.raw" "https://api.github.com/repos/$PRIVATE/contents/backend/ops/request.json?ref=main") || { echo "::error::cannot read the request on the private repository"; exit 1; }
-          [ "$(echo "$J" | jq -r .id)" = "$ID" ] || { echo "::error::the private repository's request is not $ID"; exit 1; }
-          K=$(echo "$J" | jq -r '.downloadKey // empty')
+          W="$RUNNER_TEMP/p"; ok=""
+          for n in PRIVATE_REPO_TOKEN PRIVATE_REPO MULTISPACE_REPO_TOKEN NEXORA_REPO_TOKEN; do
+            v="${!n}"; [ -n "$v" ] || continue
+            rm -rf "$W"
+            if git clone -q --depth 1 --branch main --filter=blob:none --sparse "https://x-access-token:$v@github.com/$PRIVATE.git" "$W" >/dev/null 2>&1; then ok="$n"; break; fi
+          done
+          [ -n "$ok" ] || { echo "::error::no stored token can read the private repository"; exit 1; }
+          echo "Private repository read with $ok" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "name=$ok" >> "$GITHUB_OUTPUT"
+          git -C "$W" sparse-checkout set backend/ops >/dev/null 2>&1
+          J="$W/backend/ops/request.json"
+          [ -f "$J" ] || { echo "::error::no request on the private repository"; exit 1; }
+          [ "$(jq -r .id "$J")" = "$ID" ] || { echo "::error::the private repository's request is not $ID"; exit 1; }
+          K=$(jq -r '.downloadKey // empty' "$J")
           echo "$K" | grep -Eq '^[a-f0-9]{64}$' || { echo "::error::the request has no downloadKey"; exit 1; }
           echo "::add-mask::$K"
           echo "KEY=$K" >> "$GITHUB_ENV"
+          rm -rf "$W"
       - name: Wait for the server's backup (up to 60 minutes)
         env:
           ID: ${{ steps.what.outputs.id }}
@@ -97,10 +113,11 @@ jobs:
           NEXORA_REPO_TOKEN: ${{ secrets.NEXORA_REPO_TOKEN }}
           PROJECTS_TOKEN: ${{ secrets.PROJECTS_TOKEN }}
           PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          PRIVATE_REPO: ${{ secrets.PRIVATE_REPO }}
         run: |
           # The backups' own repository first; else the Space repository (a token known to write there).
           for repo in 4BornGithub/4B-Rummy-Home 4BornGithub/4B-Multi-Space; do
-            for n in MULTISPACE_REPO_TOKEN NEXORA_REPO_TOKEN PROJECTS_TOKEN PRIVATE_REPO_TOKEN; do
+            for n in MULTISPACE_REPO_TOKEN NEXORA_REPO_TOKEN PROJECTS_TOKEN PRIVATE_REPO PRIVATE_REPO_TOKEN; do
               v="${!n}"; [ -n "$v" ] || continue
               r=$(curl -sf -H "Authorization: Bearer $v" "https://api.github.com/repos/$repo" || true)
               if [ "$(echo "$r" | jq -r '.private and .permissions.push')" = true ]; then
@@ -138,7 +155,7 @@ jobs:
       - name: Tell the server it may clean
         if: steps.what.outputs.clean == '1'
         env:
-          T: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          T: ${{ secrets[steps.priv.outputs.name] }}
           ID: ${{ steps.what.outputs.id }}
           KEEP: ${{ steps.what.outputs.keep }}
           AUDIT: ${{ steps.what.outputs.audit }}
