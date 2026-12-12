@@ -72,17 +72,21 @@ jobs:
       # Daily hours and the loop switch, read from ads-audit.txt on branch ads-audit. Rounds
       # from the schedule or from the previous round start only inside the hours; a push or a
       # manual start from the Actions tab always runs.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           ref: ads-audit
           path: ctl
           sparse-checkout: ads-audit.txt
           sparse-checkout-cone-mode: false
       - name: Check the daily hours
         id: window
+        env:
+          EVENT: ${{ github.event_name }}
+          REASON: ${{ inputs.reason }}
         run: |
-          if [ "${{ github.event_name }}" != "schedule" ] && [ "${{ inputs.reason }}" != "loop" ]; then
-            echo "Started by ${{ github.event_name }}: runs now."; echo "go=true" >> "$GITHUB_OUTPUT"; exit 0
+          if [ "$EVENT" != "schedule" ] && [ "$REASON" != "loop" ]; then
+            echo "Started by $EVENT: runs now."; echo "go=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           if grep -qiE '^loop:[[:space:]]*off[[:space:]]*$' ctl/ads-audit.txt; then
             echo "loop: off in ads-audit.txt: no round."; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
@@ -116,15 +120,17 @@ jobs:
             echo "$n: set, but it cannot read the private repository"
           done
           echo "::error::No token secret can read the private repository."; exit 1
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           repository: ${{ env.PRIVATE_REPO }}
           ref: ${{ env.SCRIPT_REF }}
           token: ${{ secrets[steps.token.outputs.name] }}
           sparse-checkout: ads-audit
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: github.event_name != 'schedule'
         with:
+          persist-credentials: false
           path: pub
           sparse-checkout: ads-audit.txt
           sparse-checkout-cone-mode: false
@@ -133,9 +139,11 @@ jobs:
       # rounds always use random devices and "ads: none".
       - name: Pick the devices (three random per site, or all)
         id: pick
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
           MODE=random; LIVE=key; SHOTS=sample
-          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "$EVENT" = "schedule" ] || [ "$EVENT" = "workflow_dispatch" ]; then
             LIVE=none; SHOTS=issues
           elif [ -f pub/ads-audit.txt ]; then
             grep -qiE '^devices:[[:space:]]*all[[:space:]]*$' pub/ads-audit.txt && MODE=all
@@ -158,13 +166,14 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           repository: ${{ env.PRIVATE_REPO }}
           ref: ${{ env.SCRIPT_REF }}
           token: ${{ secrets[needs.plan.outputs.token] }}
           sparse-checkout: ads-audit
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       # Install output goes to the private results only. Apple devices use WebKit (Safari); if
@@ -172,14 +181,16 @@ jobs:
       - name: Install the browser
         id: install
         working-directory: ads-audit
+        env:
+          ENGINE: ${{ matrix.engine }}
         run: |
           mkdir -p "$RUNNER_TEMP/out"
           npm init -y > /dev/null
           npm install playwright@1.63.0 > "$RUNNER_TEMP/out/install.txt" 2>&1
-          if npx playwright install --with-deps ${{ matrix.engine }} >> "$RUNNER_TEMP/out/install.txt" 2>&1; then
-            echo "Browser: ${{ matrix.engine }}"
+          if npx playwright install --with-deps "$ENGINE" >> "$RUNNER_TEMP/out/install.txt" 2>&1; then
+            echo "Browser: $ENGINE"
           else
-            echo "Browser: ${{ matrix.engine }} could not be installed, using chromium" | tee -a "$RUNNER_TEMP/out/install.txt"
+            echo "Browser: $ENGINE could not be installed, using chromium" | tee -a "$RUNNER_TEMP/out/install.txt"
             npx playwright install --with-deps chromium >> "$RUNNER_TEMP/out/install.txt" 2>&1
             echo "fallback=1" >> "$GITHUB_OUTPUT"
           fi
@@ -190,16 +201,21 @@ jobs:
           AUDIT_LIVE: ${{ needs.plan.outputs.live }}
           AUDIT_SCREENSHOTS: ${{ needs.plan.outputs.shots }}
           AUDIT_INTERACT: '1'
+          SITE: ${{ matrix.site }}
+          DEVICE: ${{ matrix.device }}
         run: |
-          node audit.cjs "$RUNNER_TEMP/out" "${{ matrix.site }}" "${{ matrix.device }}" > "$RUNNER_TEMP/console.txt" 2>&1 || true
+          node audit.cjs "$RUNNER_TEMP/out" "$SITE" "$DEVICE" > "$RUNNER_TEMP/console.txt" 2>&1 || true
           cp "$RUNNER_TEMP/console.txt" "$RUNNER_TEMP/out/console.txt"
           grep -E '^(PASS|FAIL) ' "$RUNNER_TEMP/console.txt" | tail -1 | tee "$RUNNER_TEMP/line.txt" || true
-          [ -s "$RUNNER_TEMP/line.txt" ] || echo "FAIL ${{ matrix.site }} ${{ matrix.device }}: the audit did not finish (details in the private results)" | tee "$RUNNER_TEMP/line.txt"
+          [ -s "$RUNNER_TEMP/line.txt" ] || echo "FAIL $SITE $DEVICE: the audit did not finish (details in the private results)" | tee "$RUNNER_TEMP/line.txt"
       - name: Results to the private repository
         if: always()
         env:
           TOKEN: ${{ secrets[needs.plan.outputs.token] }}
           DEST: runs/${{ needs.plan.outputs.stamp }}/${{ matrix.site }}/${{ matrix.device }}
+          SITE: ${{ matrix.site }}
+          DEVICE: ${{ matrix.device }}
+          STAMP: ${{ needs.plan.outputs.stamp }}
         run: |
           [ -d "$RUNNER_TEMP/out" ] || exit 0
           # The audits push to the same branch, so fetch again and retry when another got in first.
@@ -210,7 +226,7 @@ jobs:
             if git fetch -q --depth 1 origin "$RESULTS_BRANCH" 2>/dev/null; then git checkout -q -b r FETCH_HEAD; else git checkout -q --orphan r; fi
             mkdir -p "$DEST" && cp -r "$RUNNER_TEMP/out"/. "$DEST"/
             git add -A
-            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Ads audit: ${{ matrix.site }} on ${{ matrix.device }} (${{ needs.plan.outputs.stamp }})"
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Ads audit: $SITE on $DEVICE ($STAMP)"
             if git push -q origin "HEAD:$RESULTS_BRANCH" 2>/dev/null; then echo "Saved to the private repository"; exit 0; fi
             sleep $((RANDOM % 20 + 5))
           done
@@ -226,8 +242,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           repository: ${{ env.PRIVATE_REPO }}
           ref: ${{ env.SCRIPT_REF }}
           token: ${{ secrets[needs.plan.outputs.token] }}
@@ -269,14 +286,16 @@ jobs:
       actions: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           ref: ads-audit
           sparse-checkout: ads-audit.txt
           sparse-checkout-cone-mode: false
       - name: Start the next round (unless the loop is switched off in ads-audit.txt)
         env:
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if grep -qiE '^loop:[[:space:]]*off[[:space:]]*$' ads-audit.txt; then echo "The loop is off: no next round."; exit 0; fi
           sleep 30
@@ -286,5 +305,5 @@ jobs:
           NOW=$(TZ=Asia/Kolkata date +%H:%M); E=$(mins "${HOURS#*-}")
           if [ $(( $(mins "$NOW") + 85 )) -gt "$E" ]; then echo "India time $NOW: no time for another round before ${HOURS#*-}. Next round: tomorrow ${HOURS%-*}."; exit 0; fi
           sleep 30
-          gh api -X POST "repos/${{ github.repository }}/actions/workflows/ads-audit.yml/dispatches" -f ref="${{ github.event.repository.default_branch }}" -f "inputs[reason]=loop" > /dev/null
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/ads-audit.yml/dispatches" -f ref="$DEFAULT_BRANCH" -f "inputs[reason]=loop" > /dev/null
           echo "Next round started."
