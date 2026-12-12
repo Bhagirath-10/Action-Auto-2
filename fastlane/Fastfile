@@ -111,7 +111,9 @@ platform :ios do
       begin
         d = v.fetch_app_store_review_detail
         if d
-          UI.message("STATUS review notes #{v.version_string}: #{d.notes.to_s.gsub(/\s+/, ' ')[0, 300]}")
+          # The App Review notes often hold the demo sign-in for Apple's reviewers, and this
+          # repository's logs are public: say only whether they are set, never their text.
+          UI.message("STATUS review notes #{v.version_string}: #{d.notes.to_s.strip.empty? ? 'not set' : "set (#{d.notes.to_s.length} characters)"}")
           UI.message("STATUS review sign-in required #{v.version_string}: #{d.demo_account_required.inspect}")
         end
       rescue StandardError
