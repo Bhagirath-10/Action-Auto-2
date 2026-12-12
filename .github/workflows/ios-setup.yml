@@ -1,15 +1,34 @@
 name: iOS Setup
 
 # One-time setup of an app's GitHub environments and secrets. Creating
-# environments and writing their secrets needs repo admin, so this uses the
-# owner token in the PRIVATE_REPO secret.
+# environments and writing their secrets needs repo admin, so this uses an
+# admin token: the IOS_SETUP_TOKEN secret if it exists, otherwise the owner
+# token in PRIVATE_REPO.
 #
 #   step=environments  creates "<app>" and "<app>-production" (the latter needs
 #                      approval) and prints both environments' public keys.
-#   step=secrets       writes secrets into the environment "target":
+#   step=secrets       writes secrets into the environment "target", which must
+#                      be "<app>" or "<app>-production":
 #                      "encrypted" = {"key_id": "...", "secrets": {"NAME": "<sealed-box base64>"}}
 #                      (values already encrypted with that environment's public key)
 #                      "plain" = {"NAME": "value"} for non-sensitive values only.
+#
+# Security (this repository is public):
+#   - Only the repository owners listed in OWNERS may run it; anyone else with
+#     write access gets a failed run before the admin token is touched.
+#   - The admin token is given only to the steps that call the GitHub API, never
+#     to package installs, and is never printed.
+#   - Dispatch inputs are read from the event file, not passed through step
+#     "env:" (GitHub prints a step's env values in its log header), and the
+#     "plain" values are masked before anything else runs.
+#   - Secret names, the target environment and the key id are validated, so an
+#     input can't steer the admin token to another API path.
+#   - Least privilege: create a fine-grained token for THIS repository only,
+#     with "Administration: Read and write" and "Environments: Read and write"
+#     (nothing else), and save it as IOS_SETUP_TOKEN. Then PRIVATE_REPO (which
+#     other workflows use to read the private app repositories) no longer needs
+#     admin rights here.
+#   - cleanup-runs.yml deletes the run and its logs when it ends.
 
 on:
   workflow_dispatch:
@@ -23,7 +42,7 @@ on:
         type: choice
         options: [environments, secrets]
       target:
-        description: 'Environment to write secrets to (e.g. splik or splik-production)'
+        description: 'Environment to write secrets to (<app> or <app>-production)'
         required: false
         default: ""
       encrypted:
@@ -38,22 +57,87 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ios-setup
+  cancel-in-progress: false
+
 jobs:
   setup:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      GH_TOKEN: ${{ secrets.PRIVATE_REPO }}
-      APP: ${{ inputs.app }}
+      OWNERS: 4BornGithub Bhagirath-10
     steps:
+      - name: Check who started the run
+        env:
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          for o in $OWNERS; do [ "$ACTOR" = "$o" ] && exit 0; done
+          echo "::error::Only the repository owners may run iOS Setup."
+          exit 1
+
+      - name: Check the inputs (no values are printed)
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+          ev = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+          inp = ev.get("inputs") or {}
+          app = inp.get("app") or ""
+          step = inp.get("step") or ""
+          errors = []
+          if app not in ("suum", "pillowo", "splik"):
+              errors.append("unknown app")
+          if step == "secrets":
+              target = (inp.get("target") or "").strip()
+              if target not in (app, f"{app}-production"):
+                  errors.append("target must be the app's environment or its -production environment")
+              def names_ok(names):
+                  return all(isinstance(n, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,99}", n)
+                             and not n.upper().startswith("GITHUB_") for n in names)
+              for field in ("encrypted", "plain"):
+                  raw = inp.get(field) or ""
+                  try:
+                      val = json.loads(raw or "{}")
+                  except ValueError:
+                      errors.append(f"{field} is not valid JSON")
+                      continue
+                  if not isinstance(val, dict):
+                      errors.append(f"{field} must be a JSON object")
+                      continue
+                  if field == "plain":
+                      # Mask every plain value before any later output.
+                      for v in val.values():
+                          if isinstance(v, str) and v:
+                              for line in v.splitlines():
+                                  if line.strip():
+                                      print(f"::add-mask::{line}")
+                      if not names_ok(val.keys()) or not all(isinstance(v, str) for v in val.values()):
+                          errors.append("plain: names must be letters, digits or _ and values must be text")
+                  else:
+                      secrets = val.get("secrets", {})
+                      if not isinstance(secrets, dict) or not names_ok(secrets.keys()) or not all(isinstance(v, str) for v in secrets.values()):
+                          errors.append("encrypted.secrets: names must be letters, digits or _ and values must be text")
+                      if secrets and not re.fullmatch(r"[0-9]{1,40}", str(val.get("key_id", ""))):
+                          errors.append("encrypted.key_id must be the numeric key id")
+          for e in errors:
+              print(f"::error::{e}")
+          sys.exit(1 if errors else 0)
+          PY
+
+      - name: Install PyNaCl (no token in this step)
+        if: inputs.step == 'secrets'
+        run: |
+          python3 -m pip install --quiet --only-binary=:all: "pynacl==1.6.2"
+
       - name: Environments
         if: inputs.step == 'environments'
         env:
-          REVIEWERS: 4BornGithub Bhagirath-10
+          GH_TOKEN: ${{ secrets.IOS_SETUP_TOKEN || secrets.PRIVATE_REPO }}
+          APP: ${{ inputs.app }}
         run: |
           R="$GITHUB_REPOSITORY"
           gh api -X PUT "repos/$R/environments/$APP" > /dev/null
-          ids=""; for u in $REVIEWERS; do ids="$ids{\"type\":\"User\",\"id\":$(gh api "users/$u" -q .id)},"; done
+          ids=""; for u in $OWNERS; do ids="$ids{\"type\":\"User\",\"id\":$(gh api "users/$u" -q .id)},"; done
           echo "{\"prevent_self_review\":false,\"reviewers\":[${ids%,}]}" > "$RUNNER_TEMP/prod.json"
           gh api -X PUT "repos/$R/environments/$APP-production" --input "$RUNNER_TEMP/prod.json" > /dev/null
           for e in "$APP" "$APP-production"; do
@@ -63,27 +147,29 @@ jobs:
       - name: Secrets
         if: inputs.step == 'secrets'
         env:
-          TARGET: ${{ inputs.target }}
-          ENCRYPTED: ${{ inputs.encrypted }}
-          PLAIN: ${{ inputs.plain }}
+          GH_TOKEN: ${{ secrets.IOS_SETUP_TOKEN || secrets.PRIVATE_REPO }}
         run: |
-          pip install --quiet pynacl
           python3 - <<'PY'
           import base64, json, os, subprocess
+          from urllib.parse import quote
           from nacl import encoding, public
-          repo, env = os.environ["GITHUB_REPOSITORY"], os.environ["TARGET"]
+          inp = json.load(open(os.environ["GITHUB_EVENT_PATH"])).get("inputs") or {}
+          repo, env = os.environ["GITHUB_REPOSITORY"], (inp.get("target") or "").strip()
           assert env, "target is required"
           def put(name, key_id, value):
-              body = json.dumps({"encrypted_value": value, "key_id": key_id})
-              subprocess.run(["gh", "api", "-X", "PUT", f"repos/{repo}/environments/{env}/secrets/{name}", "--input", "-"],
-                             input=body.encode(), check=True, capture_output=True)
+              body = json.dumps({"encrypted_value": value, "key_id": str(key_id)})
+              path = f"repos/{repo}/environments/{quote(env, safe='')}/secrets/{quote(name, safe='')}"
+              r = subprocess.run(["gh", "api", "-X", "PUT", path, "--input", "-"],
+                                 input=body.encode(), capture_output=True)
+              if r.returncode != 0:
+                  raise SystemExit(f"could not set {name} (gh api exit {r.returncode})")
               print("set", env, name)
-          enc = json.loads(os.environ["ENCRYPTED"] or "{}")
+          enc = json.loads(inp.get("encrypted") or "{}")
           for name, value in enc.get("secrets", {}).items():
               put(name, enc["key_id"], value)
-          plain = json.loads(os.environ["PLAIN"] or "{}")
+          plain = json.loads(inp.get("plain") or "{}")
           if plain:
-              k = json.loads(subprocess.run(["gh", "api", f"repos/{repo}/environments/{env}/secrets/public-key"],
+              k = json.loads(subprocess.run(["gh", "api", f"repos/{repo}/environments/{quote(env, safe='')}/secrets/public-key"],
                                             check=True, capture_output=True).stdout)
               box = public.SealedBox(public.PublicKey(k["key"].encode(), encoding.Base64Encoder()))
               for name, value in plain.items():
